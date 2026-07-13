@@ -15,7 +15,7 @@ This compiles the Groovy sources and packages the plugin into a ZIP file in the 
 Extract the packaged plugin into your local Nextflow plugins directory:
 ```bash
 mkdir -p ~/.nextflow/plugins
-unzip -o build/plugins/nf-irods-*.zip -d ~/.nextflow/plugins/
+unzip -o build/distributions/nf-irods-*.zip -d ~/.nextflow/plugins/
 ```
 
 ## How to Configure

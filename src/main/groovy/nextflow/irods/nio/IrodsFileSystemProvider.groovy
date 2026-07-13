@@ -6,9 +6,6 @@ import java.nio.file.attribute.*
 import java.nio.file.spi.FileSystemProvider
 import java.nio.channels.FileChannel
 import java.util.concurrent.ExecutorService
-import org.irods.jargon.core.pub.io.IRODSFile
-import org.irods.jargon.core.pub.io.IRODSFileInputStream
-import org.irods.jargon.core.pub.io.IRODSFileOutputStream
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
@@ -72,20 +69,12 @@ class IrodsFileSystemProvider extends FileSystemProvider {
         return getFileSystem(uri).getPath(uri.getPath())
     }
 
-    private IRODSFile toIrodsFile(Path path) {
-        if (path instanceof IrodsPath) {
-            return ((IrodsFileSystem) path.getFileSystem()).getIrodsFile(path.toString())
-        }
-        throw new ProviderMismatchException("Path is not an IrodsPath: " + path)
-    }
-
     @Override
     InputStream newInputStream(Path path, OpenOption... options) throws IOException {
         log.info("Staging file from iRODS into Nextflow workspace: ${path}")
-        IRODSFile file = toIrodsFile(path)
         try {
             def fs = (IrodsFileSystem) path.getFileSystem()
-            return new BufferedInputStream(fs.fileFactory.instanceIRODSFileInputStream(file))
+            return new BufferedInputStream(new org.irods.irods4j.high_level.io.IRODSDataObjectInputStream(fs.getRcComm(), path.toString()))
         } catch (Exception e) {
             throw new IOException("Failed to open input stream for " + path + ": " + e.getMessage(), e)
         }
@@ -94,12 +83,14 @@ class IrodsFileSystemProvider extends FileSystemProvider {
     @Override
     OutputStream newOutputStream(Path path, OpenOption... options) throws IOException {
         log.info("Writing file to iRODS: ${path}")
-        IRODSFile file = toIrodsFile(path)
         try {
-            // Ensure parent directories exist
-            file.getParentFile().mkdirs()
             def fs = (IrodsFileSystem) path.getFileSystem()
-            return new BufferedOutputStream(fs.fileFactory.instanceIRODSFileOutputStream(file))
+            def comm = fs.getRcComm()
+            def parent = org.irods.irods4j.high_level.vfs.LogicalPath.parentPath(path.toString())
+            if (parent && !org.irods.irods4j.high_level.vfs.IRODSFilesystem.exists(comm, parent)) {
+                org.irods.irods4j.high_level.vfs.IRODSFilesystem.createCollections(comm, parent)
+            }
+            return new BufferedOutputStream(new org.irods.irods4j.high_level.io.IRODSDataObjectOutputStream(comm, path.toString(), true, true))
         } catch (Exception e) {
             throw new IOException("Failed to open output stream for " + path + ": " + e.getMessage(), e)
         }
@@ -108,12 +99,19 @@ class IrodsFileSystemProvider extends FileSystemProvider {
     @Override
     SeekableByteChannel newByteChannel(Path path, Set<? extends OpenOption> options, FileAttribute<?>... attrs) throws IOException {
         // Fallback SeekableByteChannel using local temporary files
-        IRODSFile file = toIrodsFile(path)
         Path tempFile = Files.createTempFile("irods-channel-", ".tmp")
         boolean isWrite = options.contains(StandardOpenOption.WRITE) || options.contains(StandardOpenOption.APPEND)
         boolean isRead = options.contains(StandardOpenOption.READ) || !isWrite
 
-        if (isRead && file.exists()) {
+        def fs = (IrodsFileSystem) path.getFileSystem()
+        boolean fileExists = false
+        try {
+            fileExists = org.irods.irods4j.high_level.vfs.IRODSFilesystem.exists(fs.getRcComm(), path.toString())
+        } catch (Exception e) {
+            log.warn("Failed to check file existence for " + path, e)
+        }
+
+        if (isRead && fileExists) {
             newInputStream(path).withStream { input ->
                 Files.newOutputStream(tempFile).withStream { out ->
                     input.transferTo(out)
@@ -182,29 +180,30 @@ class IrodsFileSystemProvider extends FileSystemProvider {
     @Override
     DirectoryStream<Path> newDirectoryStream(Path dir, DirectoryStream.Filter<? super Path> filter) throws IOException {
         log.debug("TRACE: Entering newDirectoryStream for path: ${dir}")
-        IRODSFile file = toIrodsFile(dir)
-        if (!file.exists()) {
-            throw new NoSuchFileException(dir.toString())
-        }
-        if (!file.isDirectory()) {
-            throw new NotDirectoryException(dir.toString())
-        }
         try {
-            log.debug("TRACE: Calling file.list() for ${dir}")
-            String[] list = file.list()
-            log.debug("TRACE: iRODS list() returned: ${list ? list.length : 0} items")
-            if (list == null) {
-                list = new String[0]
+            def fs = (IrodsFileSystem) dir.getFileSystem()
+            def comm = fs.getRcComm()
+            def status = org.irods.irods4j.high_level.vfs.IRODSFilesystem.status(comm, dir.toString())
+            if (!org.irods.irods4j.high_level.vfs.IRODSFilesystem.exists(status)) {
+                throw new NoSuchFileException(dir.toString())
             }
-            List<Path> paths = list.collect { String name ->
-                dir.resolve(name)
-            }.findAll { Path p -> filter == null || filter.accept(p) }
+            if (!org.irods.irods4j.high_level.vfs.IRODSFilesystem.isCollection(status)) {
+                throw new NotDirectoryException(dir.toString())
+            }
+            log.debug("TRACE: Calling IRODSCollectionIterator for ${dir}")
+            def it = new org.irods.irods4j.high_level.vfs.IRODSCollectionIterator(comm, dir.toString())
+            List<Path> paths = []
+            for (def entry : it) {
+                def name = org.irods.irods4j.high_level.vfs.LogicalPath.objectName(entry.path())
+                paths.add(dir.resolve(name))
+            }
             log.debug("Filtered paths: ${paths}")
+            List<Path> filteredPaths = paths.findAll { Path p -> filter == null || filter.accept(p) }
             
             return new DirectoryStream<Path>() {
                 @Override
                 Iterator<Path> iterator() {
-                    return paths.iterator()
+                    return filteredPaths.iterator()
                 }
                 @Override
                 void close() throws IOException {}
@@ -217,44 +216,63 @@ class IrodsFileSystemProvider extends FileSystemProvider {
 
     @Override
     void createDirectory(Path dir, FileAttribute<?>... attrs) throws IOException {
-        IRODSFile file = toIrodsFile(dir)
-        if (file.exists()) {
-            throw new FileAlreadyExistsException(dir.toString())
-        }
-        if (!file.mkdirs()) {
-            throw new IOException("Failed to create directory: " + dir)
+        try {
+            def fs = (IrodsFileSystem) dir.getFileSystem()
+            def comm = fs.getRcComm()
+            if (org.irods.irods4j.high_level.vfs.IRODSFilesystem.exists(comm, dir.toString())) {
+                throw new FileAlreadyExistsException(dir.toString())
+            }
+            if (!org.irods.irods4j.high_level.vfs.IRODSFilesystem.createCollection(comm, dir.toString())) {
+                throw new IOException("Failed to create directory: " + dir)
+            }
+        } catch (Exception e) {
+            if (e instanceof FileAlreadyExistsException) throw e
+            throw new IOException("Failed to create directory: " + dir, e)
         }
     }
 
     @Override
     void delete(Path path) throws IOException {
-        IRODSFile file = toIrodsFile(path)
-        if (!file.exists()) {
-            throw new NoSuchFileException(path.toString())
-        }
-        if (!file.delete()) {
-            throw new IOException("Failed to delete " + path)
+        try {
+            def fs = (IrodsFileSystem) path.getFileSystem()
+            def comm = fs.getRcComm()
+            if (!org.irods.irods4j.high_level.vfs.IRODSFilesystem.exists(comm, path.toString())) {
+                throw new NoSuchFileException(path.toString())
+            }
+            if (!org.irods.irods4j.high_level.vfs.IRODSFilesystem.remove(comm, path.toString())) {
+                throw new IOException("Failed to delete " + path)
+            }
+        } catch (Exception e) {
+            if (e instanceof NoSuchFileException) throw e
+            throw new IOException("Failed to delete " + path, e)
         }
     }
 
     @Override
     void copy(Path source, Path target, CopyOption... options) throws IOException {
         log.info("Staging file from ${source} into ${target}")
-        newInputStream(source).withStream { input ->
-            newOutputStream(target).withStream { out ->
-                input.transferTo(out)
-            }
+        try {
+            def fs = (IrodsFileSystem) source.getFileSystem()
+            def comm = fs.getRcComm()
+            org.irods.irods4j.high_level.vfs.IRODSFilesystem.copy(comm, source.toString(), target.toString())
+        } catch (Exception e) {
+            throw new IOException("Failed to copy from " + source + " to " + target + ": " + e.getMessage(), e)
         }
     }
 
     @Override
     void move(Path source, Path target, CopyOption... options) throws IOException {
         log.info("Moving file from ${source} to ${target}")
-        IRODSFile src = toIrodsFile(source)
-        IRODSFile dst = toIrodsFile(target)
-        dst.getParentFile().mkdirs()
-        if (!src.renameTo(dst)) {
-            throw new IOException("Failed to move " + source + " to " + target)
+        try {
+            def fs = (IrodsFileSystem) source.getFileSystem()
+            def comm = fs.getRcComm()
+            def parent = org.irods.irods4j.high_level.vfs.LogicalPath.parentPath(target.toString())
+            if (parent && !org.irods.irods4j.high_level.vfs.IRODSFilesystem.exists(comm, parent)) {
+                org.irods.irods4j.high_level.vfs.IRODSFilesystem.createCollections(comm, parent)
+            }
+            org.irods.irods4j.high_level.vfs.IRODSFilesystem.rename(comm, source.toString(), target.toString())
+        } catch (Exception e) {
+            throw new IOException("Failed to move " + source + " to " + target + ": " + e.getMessage(), e)
         }
     }
 
@@ -275,16 +293,23 @@ class IrodsFileSystemProvider extends FileSystemProvider {
 
     @Override
     void checkAccess(Path path, AccessMode... modes) throws IOException {
-        IRODSFile file = toIrodsFile(path)
-        if (!file.exists()) {
-            throw new NoSuchFileException(path.toString())
+        try {
+            def fs = (IrodsFileSystem) path.getFileSystem()
+            def comm = fs.getRcComm()
+            if (!org.irods.irods4j.high_level.vfs.IRODSFilesystem.exists(comm, path.toString())) {
+                throw new NoSuchFileException(path.toString())
+            }
+        } catch (Exception e) {
+            if (e instanceof NoSuchFileException) throw e
+            throw new IOException("Failed to check access for " + path + ": " + e.getMessage(), e)
         }
     }
 
     @Override
     <V extends FileAttributeView> V getFileAttributeView(Path path, Class<V> type, LinkOption... options) {
         if (type == BasicFileAttributeView.class) {
-            return (V) new IrodsFileAttributeView(toIrodsFile(path))
+            def fs = (IrodsFileSystem) path.getFileSystem()
+            return (V) new IrodsFileAttributeView(fs.getRcComm(), path.toString())
         }
         return null
     }
@@ -292,11 +317,8 @@ class IrodsFileSystemProvider extends FileSystemProvider {
     @Override
     <A extends BasicFileAttributes> A readAttributes(Path path, Class<A> type, LinkOption... options) throws IOException {
         if (type == BasicFileAttributes.class) {
-            IRODSFile file = toIrodsFile(path)
-            if (!file.exists()) {
-                throw new NoSuchFileException(path.toString())
-            }
-            return (A) new IrodsFileAttributes(file)
+            def fs = (IrodsFileSystem) path.getFileSystem()
+            return (A) new IrodsFileAttributes(fs.getRcComm(), path.toString())
         }
         throw new UnsupportedOperationException("Unsupported attribute type: " + type)
     }

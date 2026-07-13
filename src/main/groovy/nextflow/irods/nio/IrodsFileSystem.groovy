@@ -3,13 +3,8 @@ package nextflow.irods.nio
 import java.nio.file.*
 import java.nio.file.attribute.UserPrincipalLookupService
 import groovy.json.JsonSlurper
-import org.irods.jargon.core.connection.AuthScheme
-import org.irods.jargon.core.connection.IRODSAccount
-import org.irods.jargon.core.connection.SettableJargonProperties
-import org.irods.jargon.core.connection.ClientServerNegotiationPolicy.SslNegotiationPolicy
-import org.irods.jargon.core.pub.IRODSFileSystem
-import org.irods.jargon.core.pub.io.IRODSFile
-import org.irods.jargon.core.pub.io.IRODSFileFactory
+import org.irods.irods4j.low_level.api.IRODSApi
+import org.irods.irods4j.high_level.connection.IRODSConnection
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
@@ -20,9 +15,8 @@ class IrodsFileSystem extends FileSystem {
     private final Map config
     private boolean open = true
 
-    private IRODSFileSystem irodsFileSystem
-    private IRODSAccount irodsAccount
-    private IRODSFileFactory fileFactory
+    private IRODSConnection irodsConnection
+    private IRODSApi.RcComm rcComm
 
     IrodsFileSystem(IrodsFileSystemProvider provider, URI uri, Map config) {
         this.provider = provider
@@ -187,46 +181,36 @@ class IrodsFileSystem extends FileSystem {
                 }
             }
             String zone = config.zone ?: System.getenv("IRODS_ZONE_NAME") ?: envConfig.irods_zone_name ?: ""
-            String defaultStorageResource = config.defaultStorageResource ?: System.getenv("IRODS_DEFAULT_RESOURCE") ?: envConfig.irods_default_resource ?: ""
-            String homeDirectory = config.homeDirectory ?: envConfig.irods_home ?: "/${zone}/home/${username}"
             String authSchemeStr = config.authenticationScheme ?: envConfig.irods_authentication_scheme ?: ""
             String clientServerPolicy = config.sslNegotiationPolicy ?: envConfig.irods_client_server_policy ?: ""
 
             log.info("Connecting to iRODS at ${host}:${port} as ${username} (zone: ${zone})")
             
-            this.irodsFileSystem = IRODSFileSystem.instance()
-
-            // Configure SSL Negotiation Policy on the session if specified
+            def connOptions = new org.irods.irods4j.low_level.api.IRODSApi$ConnectionOptions()
             if (clientServerPolicy) {
-                def session = irodsFileSystem.getIrodsSession()
-                def props = new SettableJargonProperties(session.getJargonProperties())
-                if (clientServerPolicy.equalsIgnoreCase("CS_NEG_REQUIRE")) {
-                    log.info("Setting SSL negotiation policy to CS_NEG_REQUIRE")
-                    props.setNegotiationPolicy(SslNegotiationPolicy.CS_NEG_REQUIRE)
-                } else if (clientServerPolicy.equalsIgnoreCase("CS_NEG_DONT_CARE")) {
-                    log.info("Setting SSL negotiation policy to CS_NEG_DONT_CARE")
-                    props.setNegotiationPolicy(SslNegotiationPolicy.CS_NEG_DONT_CARE)
-                } else if (clientServerPolicy.equalsIgnoreCase("CS_NEG_REFUSE")) {
-                    log.info("Setting SSL negotiation policy to CS_NEG_REFUSE")
-                    props.setNegotiationPolicy(SslNegotiationPolicy.CS_NEG_REFUSE)
-                }
-                session.setJargonProperties(props)
+                connOptions.clientServerNegotiation = clientServerPolicy
             }
 
-            this.irodsAccount = IRODSAccount.instance(host, port, username, password, homeDirectory, zone, defaultStorageResource)
+            this.irodsConnection = new org.irods.irods4j.high_level.connection.IRODSConnection(connOptions)
+            def qualifiedUser = new org.irods.irods4j.high_level.connection.QualifiedUsername(username, zone)
             
-            // Configure PAM Authentication if specified
+            this.irodsConnection.connect(host, port, qualifiedUser)
+            this.rcComm = this.irodsConnection.getRcComm()
+
+            org.irods.irods4j.authentication.AuthPlugin authPlugin
             if (authSchemeStr.equalsIgnoreCase("pam") || authSchemeStr.equalsIgnoreCase("pam_password")) {
                 if (fromObfuscatedFile) {
                     log.info("Using STANDARD authentication for iRODS connection because password was read from obfuscated file (which contains the negotiated short-lived token)")
-                    irodsAccount.setAuthenticationScheme(AuthScheme.STANDARD)
+                    authPlugin = new org.irods.irods4j.authentication.NativeAuthPlugin()
                 } else {
                     log.info("Using PAM authentication for iRODS connection")
-                    irodsAccount.setAuthenticationScheme(AuthScheme.PAM)
+                    authPlugin = new org.irods.irods4j.authentication.PamPasswordAuthPlugin(false)
                 }
+            } else {
+                authPlugin = new org.irods.irods4j.authentication.NativeAuthPlugin()
             }
 
-            this.fileFactory = irodsFileSystem.getIRODSAccessObjectFactory().getIRODSFileFactory(irodsAccount)
+            this.irodsConnection.authenticate(authPlugin, password)
         } catch (Exception e) {
             String msg = e.getMessage() ?: ""
             if (e.getClass().getSimpleName() == "InvalidUserException" || msg.contains("-816000") || msg.contains("-840000")) {
@@ -240,7 +224,7 @@ class IrodsFileSystem extends FileSystem {
                     log.error("=========================================================================")
                     log.error("")
                 } else {
-                    log.error("iRODS Authentication Error: Invalid user or password.")
+                    log.error("iRODS Authentication Error: Invalid user or password (error code: -840000 or -816000).")
                 }
             }
             log.error("Failed to initialize iRODS filesystem connection", e)
@@ -248,19 +232,11 @@ class IrodsFileSystem extends FileSystem {
         }
     }
 
-    IRODSFile getIrodsFile(String path) {
+    IRODSApi.RcComm getRcComm() {
         if (!isOpen()) {
             throw new ClosedFileSystemException()
         }
-        return fileFactory.instanceIRODSFile(path)
-    }
-
-    IRODSFileSystem getIrodsFileSystem() {
-        return irodsFileSystem
-    }
-
-    IRODSAccount getIrodsAccount() {
-        return irodsAccount
+        return rcComm
     }
 
     @Override
@@ -272,8 +248,12 @@ class IrodsFileSystem extends FileSystem {
     void close() throws IOException {
         if (open) {
             open = false
-            if (irodsFileSystem != null) {
-                irodsFileSystem.closeAndKeepSession()
+            if (irodsConnection != null) {
+                try {
+                    irodsConnection.close()
+                } catch (Exception e) {
+                    log.warn("Failed to close irodsConnection: ${e.message}")
+                }
             }
         }
     }

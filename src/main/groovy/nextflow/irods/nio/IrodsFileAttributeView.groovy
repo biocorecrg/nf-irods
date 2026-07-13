@@ -3,13 +3,13 @@ package nextflow.irods.nio
 import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
-import org.irods.jargon.core.pub.io.IRODSFile
-
 class IrodsFileAttributeView implements BasicFileAttributeView {
-    private final IRODSFile file
+    private final org.irods.irods4j.low_level.api.IRODSApi$RcComm comm
+    private final String path
 
-    IrodsFileAttributeView(IRODSFile file) {
-        this.file = file
+    IrodsFileAttributeView(org.irods.irods4j.low_level.api.IRODSApi$RcComm comm, String path) {
+        this.comm = comm
+        this.path = path
     }
 
     @Override
@@ -19,7 +19,7 @@ class IrodsFileAttributeView implements BasicFileAttributeView {
 
     @Override
     BasicFileAttributes readAttributes() throws IOException {
-        return new IrodsFileAttributes(file)
+        return new IrodsFileAttributes(comm, path)
     }
 
     @Override

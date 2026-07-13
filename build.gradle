@@ -2,7 +2,7 @@ plugins {
     id 'io.nextflow.nextflow-plugin' version '1.0.0-beta.10'
 }
 
-version = '0.1.1'
+version = '0.1.2'
 group = 'io.nextflow'
 
 repositories {
@@ -28,7 +28,7 @@ configurations {
 }
 
 dependencies {
-    implementation 'org.irods.jargon:jargon-core:4.3.7.0-RELEASE'
+    implementation 'org.irods:irods4j:0.6.0'
     runtimeOnly 'org.apache.logging.log4j:log4j-to-slf4j:2.20.0'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }

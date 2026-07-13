@@ -7,10 +7,10 @@ echo "=== 1. Building the plugin ==="
 make assemble
 
 echo "=== 2. Installing the plugin locally ==="
-mkdir -p ~/.nextflow/plugins
+mkdir -p ~/.nextflow/plugins/nf-irods-0.1.1
 # Remove any previous version to ensure clean install
-rm -rf ~/.nextflow/plugins/nf-irods-*
-unzip -o build/distributions/nf-irods-*.zip -d ~/.nextflow/plugins/
+rm -rf ~/.nextflow/plugins/nf-irods-0.1.1/*
+unzip -o build/distributions/nf-irods-*.zip -d ~/.nextflow/plugins/nf-irods-0.1.1/
 
 echo "=== 3. Starting iRODS container ==="
 # Check if container already exists and remove it
